@@ -27,6 +27,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// change settles well inside NFR-001's one-second bound. [NFR-001]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Brief dips in the measured peak can occur while a stream keeps playing.
+const STOP_HOLD: Duration = Duration::from_millis(600);
+
 /// Delay before the supervisor restarts a monitor task that died. [FR-018]
 const SUPERVISOR_RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -164,21 +167,27 @@ impl StreamSample {
     }
 }
 
-/// Tracks how long the peak has stayed above the threshold. [FR-016]
+/// Holds each transition until the measured peak stays on its new side of the threshold.
 #[derive(Debug, Default)]
 struct ActivityWindow {
-    above_since: Option<Instant>,
+    active: bool,
+    pending_since: Option<Instant>,
 }
 
 impl ActivityWindow {
-    /// Returns true once the active condition has held for at least `window`.
     fn update(&mut self, above_threshold: bool, now: Instant, window: Duration) -> bool {
-        if !above_threshold {
-            self.above_since = None;
-            return false;
+        if above_threshold == self.active {
+            self.pending_since = None;
+            return self.active;
         }
-        let since = *self.above_since.get_or_insert(now);
-        now.duration_since(since) >= window
+
+        let hold = if above_threshold { window } else { STOP_HOLD };
+        let since = *self.pending_since.get_or_insert(now);
+        if now.duration_since(since) >= hold {
+            self.active = above_threshold;
+            self.pending_since = None;
+        }
+        self.active
     }
 }
 
@@ -263,7 +272,10 @@ async fn run_monitor(
         "Starting the PipeWire activity monitor"
     );
 
-    let mut window = ActivityWindow::default();
+    let mut window = ActivityWindow {
+        active: last_active.load(Ordering::Relaxed),
+        ..ActivityWindow::default()
+    };
     let mut taps = TapPool::new();
     let mut probe_healthy = true;
 
@@ -332,11 +344,7 @@ async fn probe_sink_inputs(
             command.arg("sink-inputs");
             command
         }
-        _ => {
-            let mut command = tokio::process::Command::new("pactl");
-            command.args(["list", "sink-inputs"]);
-            command
-        }
+        _ => pactl_sink_inputs(),
     };
     let output = tokio::time::timeout(timeout, command.output())
         .await
@@ -363,6 +371,13 @@ async fn probe_sink_inputs(
     }
 
     Ok(parse_sink_inputs(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The sink-input parser and connection-error checks expect English output.
+fn pactl_sink_inputs() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("pactl");
+    command.env("LC_ALL", "C").args(["list", "sink-inputs"]);
+    command
 }
 
 /// Parses the text form of `pactl list sink-inputs`.
@@ -857,6 +872,35 @@ mod tests {
         assert!(!activity.update(true, start, window));
         assert!(!activity.update(false, start + Duration::from_millis(100), window));
         assert!(!activity.update(true, start + Duration::from_millis(150), window));
+    }
+
+    #[test]
+    fn brief_dips_do_not_reset_an_active_stream() {
+        let start = Instant::now();
+        let window = Duration::from_millis(200);
+        let mut activity = ActivityWindow::default();
+        assert!(!activity.update(true, start, window));
+        let playing = start + window;
+        assert!(activity.update(true, playing, window));
+
+        let dip = playing + POLL_INTERVAL;
+        assert!(activity.update(false, dip, window));
+        assert!(activity.update(true, dip + STOP_HOLD - POLL_INTERVAL, window));
+
+        let silence = dip + STOP_HOLD;
+        assert!(activity.update(false, silence, window));
+        assert!(activity.update(false, silence + STOP_HOLD - POLL_INTERVAL, window));
+        assert!(!activity.update(false, silence + STOP_HOLD, window));
+    }
+
+    #[test]
+    fn pactl_probe_overrides_the_inherited_locale() {
+        let command = pactl_sink_inputs();
+        assert!(
+            command.as_std().get_envs().any(|(key, value)| {
+                key == "LC_ALL" && value == Some(std::ffi::OsStr::new("C"))
+            })
+        );
     }
 
     #[test]

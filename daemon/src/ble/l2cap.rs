@@ -9,11 +9,12 @@ use bluer::l2cap::{
 };
 use bluer::{Address, AddressType};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::info;
 
-/// Upper bound on a CoC connect attempt.
+/// Upper bound on connecting and negotiating link security.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SECURITY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// An open BLE L2CAP Connection-Oriented Channel to a peer.
 #[allow(dead_code)] // Read and written by the authentication handler in the next step.
@@ -29,12 +30,9 @@ pub struct L2capChannel {
 
 /// Connect to a BLE device over an L2CAP CoC on `psm`.
 ///
-/// `address_type` must match the address the peer advertised with, otherwise
-/// the kernel rejects the LE connection. The channel uses `SecurityLevel::High`,
-/// which the phone accepted in captures; authentication still happens at the
-/// application layer. After the connect, the phone sends nothing: it waits for
-/// `AUTH_INITIATE` first (10 s watchdog), and frames messages as protobuf
-/// varint-length delimited.
+/// Use the address type of the peer's LE address, or of its identity when BlueZ
+/// can resolve the peer's private address. The link must negotiate
+/// `SecurityLevel::High` before the application starts its own authentication.
 pub async fn connect_l2cap_coc(
     device_address: &str,
     address_type: AddressType,
@@ -69,7 +67,8 @@ pub async fn connect_l2cap_coc(
     info!(%address, ?address_type, psm, "Connecting BLE L2CAP CoC");
     let target = SocketAddr::new(address, address_type, psm);
 
-    let stream = timeout(CONNECT_TIMEOUT, socket.connect(target))
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let stream = timeout_at(deadline, socket.connect(target))
         .await
         .map_err(|_| {
             anyhow!(
@@ -79,7 +78,31 @@ pub async fn connect_l2cap_coc(
         })?
         .with_context(|| format!("connect to {address} PSM {psm:#06x}"))?;
 
-    info!(%address, psm, "BLE L2CAP CoC connected");
+    // Writability and SO_ERROR=0 can arrive before SMP completes. Once the
+    // socket closes, conn_info reports ENOTCONN instead of the configured
+    // security level that BT_SECURITY can return without an active link.
+    let (handle, mtu, security) = timeout_at(deadline, async {
+        let socket = stream.as_ref();
+        loop {
+            let connection = socket
+                .conn_info()
+                .context("verify connected L2CAP socket")?;
+            let security = socket
+                .security()
+                .context("read negotiated L2CAP security")?;
+            if security.level >= SecurityLevel::High && security.key_size > 0 {
+                let mtu = socket.send_mtu().context("read L2CAP send MTU")?;
+                return Ok::<_, anyhow::Error>((connection.hci_handle, mtu, security));
+            }
+            sleep(SECURITY_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!("timed out waiting for authenticated LE encryption on {address} PSM {psm:#06x}")
+    })??;
+
+    info!(%address, psm, handle, mtu, security = ?security.level, "BLE L2CAP CoC connected");
     Ok(L2capChannel {
         stream,
         psm,
